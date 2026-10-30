@@ -277,8 +277,9 @@ fn print_summary(result: &RunResult) {
 
 /// A path that exists is used as is; a bare name is looked up in the adapter directory
 fn resolve_adapter(arg: &str) -> Result<PathBuf> {
+    // a directory named like a repo (running from the ops folder) isn't an adapter file
     let path = PathBuf::from(arg);
-    if path.exists() {
+    if path.is_file() {
         return Ok(path);
     }
 

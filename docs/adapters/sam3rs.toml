@@ -5,8 +5,8 @@
 # result). Until that patch lands in sam3rs, apply it in your worktree before building
 # both arms
 # Metric: osam protocol on dogs.jpg, median of 5 after one warmup, in ms (0.1 ms resolution)
-# Fingerprint: sha256 of one more encode and one call per prompt (scores, boxes, DETR
-# queries, masks), so these benches require bit-identical output. Precision changes need
+# Fingerprint: sha256 of the last timed call of each prompt (scores, boxes, DETR queries,
+# masks), run on the last timed embedding, so these benches require bit-identical output. Precision changes need
 # the parity gate in README.md
 
 name = "sam3rs"
