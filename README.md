@@ -6,9 +6,13 @@ It does one thing: a paired timing comparison of two binaries on the repo's own 
 
 ## Install
 
+On an x86_64 Linux GPU host, install or update the latest release into `~/.local/bin`:
+
 ```sh
-cargo install --path crates/gpu-ab
+gh release download --repo praveenperera/gpu-ab --pattern install.sh -O - | bash
 ```
+
+From a checkout, `just install` does the same, and `just release local` builds the checkout and installs it there instead. `~/.local/bin` must come before any older `cargo install` copy in `~/.cargo/bin` on `PATH`; `install.sh` warns when it doesn't.
 
 The workspace has two crates:
 
@@ -150,10 +154,16 @@ LOG-entry.md      draft LOG.md entry
 
 `result.json` is rewritten after every arm while the run is in progress (status `running`), so a killed job leaves a partial record. A refused run has status `failed`, the error, and no statistics.
 
-## Tests
+## Development
 
 ```sh
-cargo test
+just ci   # fmt check, clippy, tests; what CI runs
 ```
+
+To release: commit, `just bump patch` (or `minor`, `major`), commit the bump, push, then `just release` and `just release-watch`. The Release workflow publishes a static `x86_64-unknown-linux-musl` binary and `install.sh`.
+
+[AGENTS.md](AGENTS.md) lists what gpu-ab deliberately leaves out and where those needs belong instead.
+
+### Tests
 
 Unit tests cover the t-interval, the verdict rule, ABBA order and placeholder expansion. `crates/gpu-ab/tests/end_to_end.rs` runs the CLI against a fake bench script and a fake `nvidia-smi`, with no GPU: an A/A run, an A/B run that accepts a clear win, a broken experiment refused by its hash, one refused by its gate, and a busy GPU that invalidates every arm.
