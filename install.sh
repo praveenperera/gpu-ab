@@ -7,8 +7,8 @@
 #
 # Downloads go through `gh` when it is installed and logged in, and otherwise
 # through the GitHub API with curl and GH_TOKEN, so a private repository works
-# too. The only release build is static x86_64 Linux, since gpu-ab runs on the
-# NVIDIA GPU hosts
+# too. Release builds are static x86_64 Linux, for the NVIDIA GPU hosts, and
+# arm64 macOS, for Apple silicon
 
 set -euo pipefail
 
@@ -24,6 +24,7 @@ die() {
 target_triple() {
     case "$(uname -s)-$(uname -m)" in
         Linux-x86_64) echo x86_64-unknown-linux-musl ;;
+        Darwin-arm64) echo aarch64-apple-darwin ;;
         *) die "no release build for $(uname -s) $(uname -m)" ;;
     esac
 }

@@ -20,3 +20,8 @@ sha2 = "0.11.1"
 statrs = "0.19.1"
 toml = "1.1.8"
 uuid = { version = "1.29.0", features = ["v4", "serde"] }
+
+# the Apple GPU probe: IOReport through CoreFoundation, and getloadavg
+[target.'cfg(target_os = "macos")'.dependencies]
+core-foundation-sys = "0.8.7"
+libc = "0.2.191"

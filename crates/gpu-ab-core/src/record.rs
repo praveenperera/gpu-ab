@@ -10,7 +10,7 @@ use eyre::{Result, WrapErr, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    gpu::{Environment, GpuSnapshot},
+    gpu::{AppleArm, Environment, GpuSnapshot},
     plan::{Mode, Noise, Plan},
     schedule::{Arm, Slot},
     stats::{PairStats, pair_stats},
@@ -63,11 +63,15 @@ pub struct ArmRecord {
     pub fingerprint: Option<String>,
     /// Whether the gate passed; `None` when the bench has no gate
     pub gate_passed: Option<bool>,
-    /// False when another process was on the GPU before or after the arm
+    /// False when another process was on the GPU before or after the arm, or, on Apple
+    /// silicon, used it during the arm
     pub valid: bool,
     pub invalid_reason: Option<String>,
     pub gpu_before: GpuSnapshot,
     pub gpu_after: GpuSnapshot,
+    /// Apple GPU use during the arm, from the two snapshots; absent on NVIDIA hosts
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apple: Option<AppleArm>,
 }
 
 /// One control/experiment pair
@@ -318,6 +322,10 @@ impl RunResult {
     }
 
     fn env_line(&self) -> String {
+        if self.environment.as_ref().is_some_and(|e| e.os.is_some()) {
+            return self.apple_env_line();
+        }
+
         let mut parts = Vec::new();
         if let Some(env) = &self.environment {
             let gpu = env.gpus.first().map(|g| g.name.as_str()).unwrap_or("no GPU");
@@ -370,6 +378,95 @@ impl RunResult {
 
         parts.join("; ")
     }
+}
+
+impl RunResult {
+    /// The `Env` line for Apple silicon: what the GPU ran at and who else used it
+    fn apple_env_line(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(env) = &self.environment {
+            let gpu = env.gpus.first();
+            let name = gpu.map(|g| g.name.as_str()).unwrap_or("Apple GPU");
+            let cores = gpu
+                .and_then(|g| g.cores)
+                .map(|c| format!(" ({c}-core GPU)"))
+                .unwrap_or_default();
+            parts.push(format!(
+                "{name}{cores}, {}, AGX driver {}",
+                env.os.as_deref().unwrap_or("macOS ?"),
+                env.driver
+            ));
+        }
+
+        let arms: Vec<&AppleArm> = self.arms.iter().filter_map(|a| a.apple.as_ref()).collect();
+        if let Some((lo, hi)) = range(arms.iter().filter_map(|a| a.gpu_mean_mhz)) {
+            parts.push(format!("GPU {} MHz mean while active", span(lo, hi, 0)));
+        }
+
+        if let Some((lo, hi)) = range(arms.iter().filter_map(|a| a.gpu_power_w)) {
+            parts.push(format!("{} W", span(lo, hi, 1)));
+        }
+
+        let snaps = || {
+            self.arms
+                .iter()
+                .flat_map(|a| [&a.gpu_before, &a.gpu_after])
+                .filter_map(|s| s.apple.as_ref())
+        };
+        let pressure = |a: &&ArmRecord| -> Vec<String> {
+            [&a.gpu_before, &a.gpu_after]
+                .iter()
+                .filter_map(|s| s.apple.as_ref()?.thermal_pressure.clone())
+                .collect()
+        };
+        let read = self.arms.iter().filter(|a| !pressure(a).is_empty()).count();
+        let hot = self
+            .arms
+            .iter()
+            .filter(|a| pressure(a).iter().any(|t| t != "nominal"))
+            .count();
+        parts.push(match (read, hot) {
+            (0, _) => "thermal pressure not read".to_owned(),
+            (_, 0) => "thermal pressure nominal".to_owned(),
+            _ => format!("thermal pressure above nominal on {hot} arms"),
+        });
+
+        let mut modes: Vec<&str> = snaps().filter_map(|s| s.power_mode.as_deref()).collect();
+        modes.sort_unstable();
+        modes.dedup();
+        if !modes.is_empty() {
+            parts.push(format!("power mode {}", modes.join(" and ")));
+        }
+
+        if let Some((_, hi)) = range(arms.iter().map(|a| a.other_share)) {
+            parts.push(format!("other GPU users <= {}", pct(hi)));
+        }
+
+        if let Some((_, hi)) = range(arms.iter().map(|a| a.window_server_share)) {
+            parts.push(format!("WindowServer <= {}", pct(hi)));
+        }
+
+        if let Some((_, hi)) = range(arms.iter().filter_map(|a| a.ane_power_w)) {
+            parts.push(format!("ANE <= {hi:.1} W"));
+        }
+
+        if let Some((_, hi)) = range(self.arms.iter().filter_map(|a| a.gpu_before.loadavg.map(|l| l[0]))) {
+            parts.push(format!("host load <= {hi:.2}"));
+        }
+
+        parts.join("; ")
+    }
+}
+
+/// `lo-hi`, or one number when they print the same
+fn span(lo: f64, hi: f64, decimals: usize) -> String {
+    let (lo, hi) = (format!("{lo:.decimals$}"), format!("{hi:.decimals$}"));
+    if lo == hi { lo } else { format!("{lo}-{hi}") }
+}
+
+fn range(vals: impl Iterator<Item = f64>) -> Option<(f64, f64)> {
+    let (lo, hi) = vals.fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| (lo.min(v), hi.max(v)));
+    lo.is_finite().then_some((lo, hi))
 }
 
 /// Reads the noise figure (per-pair ratio sd) from a finished A/A run's result file

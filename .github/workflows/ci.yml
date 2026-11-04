@@ -14,10 +14,14 @@ concurrency:
 
 jobs:
   ci:
-    name: just ci
-    # the tests use a fake bench and a fake nvidia-smi, so no GPU runner is needed, and gpu-ab
-    # only runs on Linux GPU hosts
-    runs-on: ubuntu-24.04
+    name: just ci (${{ matrix.os }})
+    # the tests use a fake bench and a fake nvidia-smi or ioreg, so no GPU runner is needed;
+    # Linux builds the NVIDIA probe and macOS the Apple silicon one
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable

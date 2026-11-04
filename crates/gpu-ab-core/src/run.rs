@@ -14,7 +14,7 @@ use regex::Regex;
 
 use crate::{
     adapter::{MetricSpec, Vars},
-    gpu::{self, GpuSnapshot},
+    gpu::{self, AppleArm, GpuSnapshot},
     plan::Plan,
     record::{ArmRecord, RunResult, Status},
     schedule::{Arm, Slot, abba},
@@ -141,17 +141,31 @@ fn run_arm(result: &RunResult, slot: &Slot, reference: &mut Option<Reference>) -
 
     let gpu_before = gpu::snapshot()?;
     let started = Instant::now();
-    let status = Command::new(&argv[0])
+    // every arm is a fresh process, so no state carries over from the arm before it
+    let mut child = Command::new(&argv[0])
         .args(&argv[1..])
         .current_dir(&cwd)
         .envs(&env)
         .stdin(Stdio::null())
         .stdout(File::create(&stdout_path)?)
         .stderr(File::create(&stderr_path)?)
-        .status()
+        .spawn()
         .wrap_err_with(|| format!("starting {:?} in {}", argv[0], cwd.display()))?;
+    let bench_pid = child.id();
+    let status = child.wait().wrap_err_with(|| format!("waiting for {:?}", argv[0]))?;
     let wall_s = started.elapsed().as_secs_f64();
     let gpu_after = gpu::snapshot()?;
+    let apple = match (&gpu_before.apple, &gpu_after.apple) {
+        (Some(before), Some(after)) => {
+            let pstates = result
+                .environment
+                .as_ref()
+                .and_then(|e| e.gpus.first())
+                .and_then(|g| g.pstates_mhz.as_deref());
+            Some(AppleArm::between(before, after, wall_s, Some(bench_pid), pstates))
+        }
+        _ => None,
+    };
 
     if !status.success() {
         bail!("bench exited with {status}; stderr tail:\n{}", tail(&stderr_path, 15));
@@ -208,7 +222,9 @@ fn run_arm(result: &RunResult, slot: &Slot, reference: &mut Option<Reference>) -
         });
     }
 
-    let invalid_reason = other_processes(&gpu_before, "before").or_else(|| other_processes(&gpu_after, "after"));
+    let invalid_reason = other_processes(&gpu_before, "before")
+        .or_else(|| other_processes(&gpu_after, "after"))
+        .or_else(|| apple.as_ref().and_then(AppleArm::invalid_reason));
     Ok(ArmRecord {
         slot: slot.clone(),
         label,
@@ -221,6 +237,7 @@ fn run_arm(result: &RunResult, slot: &Slot, reference: &mut Option<Reference>) -
         invalid_reason,
         gpu_before,
         gpu_after,
+        apple,
     })
 }
 

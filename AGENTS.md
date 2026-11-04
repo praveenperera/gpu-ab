@@ -26,8 +26,8 @@ The live adapters are in `~/code/private-workbench/ops/<repo>/hill-climb/gpu-ab.
 
 # Checks
 
-`just ci` runs fmt, clippy and the tests, as CI does. The end-to-end tests use a fake bench and a fake `nvidia-smi`, so they need no GPU. Anything that does need a GPU goes through the homebased queue.
+`just ci` runs fmt, clippy and the tests, as CI does. The end-to-end tests use a fake bench and a fake `nvidia-smi` on Linux or `ioreg` on macOS, so they need no GPU; CI runs them on both. Anything that does need a GPU goes through the homebased queue.
 
 # Release
 
-Commit, `just bump <part>`, commit the bump, push, `just release`, then `just release-watch`. The Release workflow builds a static x86_64 Linux binary and publishes it with `install.sh`.
+Commit, `just bump <part>`, commit the bump, push, `just release`, then `just release-watch`. The Release workflow builds a static x86_64 Linux binary and an arm64 macOS one and publishes them with `install.sh`.

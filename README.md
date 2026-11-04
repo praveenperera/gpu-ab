@@ -6,7 +6,7 @@ It does one thing: a paired timing comparison of two binaries on the repo's own 
 
 ## Install
 
-On an x86_64 Linux GPU host, install or update the latest release into `~/.local/bin`:
+On an x86_64 Linux NVIDIA host or an Apple silicon Mac, install or update the latest release into `~/.local/bin`:
 
 ```sh
 gh release download --repo praveenperera/gpu-ab --pattern install.sh -O - | bash
@@ -24,11 +24,11 @@ The workspace has two crates:
 1. **Prepare.** `gpu-ab prepare` creates a run directory and copies the control and experiment binaries (and `gpu-ab` itself) into `bin/`, recording their sha256. It then writes `plan.json` and `job.json`, a homebased queue spec with one step, and prints the submit command with a job id chosen up front. Only the copies run, so a rebuild while the job waits can't change what it measures.
 2. **Submit.** Paste the printed `homebased --json resource job submit --job-id <uuid> --spec <run>/job.json`. gpu-ab never talks to the queue itself.
 3. **Run.** Inside the job, `gpu-ab run <run>` runs every arm back to back: by default 2 uncounted warmup arms (control, then experiment), then 6 pairs in ABBA order (`AB BA AB BA AB BA`). For each arm it:
-   - records `nvidia-smi` clocks, temperature, power, utilization, throttle reasons and compute processes, plus the host load average, before and after the arm;
-   - runs the bench with the adapter's argv, env and working directory, and fails the run if it exits nonzero;
+   - records GPU state and the host load average before and after the arm: on Linux, `nvidia-smi` clocks, temperature, power, utilization, throttle reasons and compute processes; on macOS, the readings in [Apple silicon](#apple-silicon);
+   - runs the bench in a fresh process with the adapter's argv, env and working directory, and fails the run if it exits nonzero;
    - checks the output: the hash command's output must equal the first control arm's, and the gate command, if any, must exit 0. A mismatch stops the run with an error naming the arm, and no verdict is written;
    - reads the metric from the arm's files;
-   - marks the arm invalid if any compute process was on the GPU before or after it. Pairs with an invalid arm are left out of the statistics.
+   - marks the arm invalid if any compute process was on the GPU before or after it, or, on macOS, if other processes used the GPU for at least 1% of the arm. Pairs with an invalid arm are left out of the statistics.
 4. **Decide.** It writes `result.json` and `LOG-entry.md`, a ready-to-paste entry in the playbook's section 6 format, and prints the verdict. Lines it can't know (hypothesis, ceiling, guards, cause, decision) are left as `<fill in>`.
 
 An A/A run (`--aa`) times the control against a second copy of itself to measure paired noise. Its noise figure is the standard deviation of the per-pair ratios. Pass it to later A/B runs with `--noise-from <aa run dir>`, or as a number with `--noise 0.2%`. `--noise-from` takes only a completed A/A run with at least 6 valid pairs, on the same adapter and bench.
@@ -98,9 +98,25 @@ gpu-ab: run refused: arm 01-w-exp (exp): output fingerprint 0a798883e8eb differs
 
 A run directory runs once. `gpu-ab run` refuses a directory that already has arms; prepare a new one instead of re-running a settled case.
 
+## Apple silicon
+
+On macOS, gpu-ab reads the GPU without root. Before and after every arm it records:
+
+- every Metal process's cumulative GPU time, from `ioreg`'s per-client `accumulatedGPUTime`, and the instantaneous `Device Utilization %`;
+- GPU performance-state residency and GPU and Neural Engine energy, from IOReport, the counters behind `powermetrics`;
+- the thermal pressure level (`notifyutil -g com.apple.system.thermalpressurelevel`) and the power mode (`pmset -g`).
+
+`result.json` keeps the raw readings in each snapshot's `apple` field, and each arm's `apple` field holds the difference: other processes' GPU time and its share of the arm's wall time, WindowServer's share, the GPU's active share and mean frequency (from the P-state table in `ioreg`'s power manager), and GPU and Neural Engine power. The `Env` line of the log entry summarizes them across arms.
+
+**Other GPU users.** The queue can't see iOS simulators, browsers or other projects' Core ML jobs, and CPU load doesn't show them: one pushed a Core ML call from 168 to 250 ms. An arm is invalid when processes other than the bench together used the GPU for at least 1% of the time between the `ioreg` readings around it, which is the arm plus about 50 ms. WindowServer is recorded but exempt, because it composites the display all the time and the apps that keep it busy have GPU clients of their own. GPU time is counted per Metal client, keyed by its registry id, so a reused pid can't hide anything. A client's time is the sum over its open command queues, so closing a queue makes it go down; when that happens to a client that submitted work during the arm, how much it used can't be known, and the arm is invalid too. A client that closes before the second reading isn't seen, so a process that exits during the arm is missed.
+
+**Noise.** Run-to-run medians drift 2-7% on the Mac, so measure A/A noise there before trusting the bar; pairing in one job cancels most of the drift. Each arm already runs in a fresh process. Thermal pressure above nominal and the power mode are recorded but never invalidate an arm, as NVIDIA throttle reasons are.
+
+The sam3rs Metal adapter ([copy](docs/adapters/sam3rs-metal.toml)) has its own name, `sam3rs-metal`, so its noise figures never apply to the CUDA benches; pass its path to `--adapter`.
+
 ## Adapter format
 
-One TOML file per repo. The live adapters are in `~/code/private-workbench/ops/<repo>/hill-climb/gpu-ab.toml`, because the repos are public. Copies are in [docs/adapters/](docs/adapters/) for [speakrs](docs/adapters/speakrs.toml), [scriptrs](docs/adapters/scriptrs.toml) and [sam3rs](docs/adapters/sam3rs.toml).
+One TOML file per repo. The live adapters are in `~/code/private-workbench/ops/<repo>/hill-climb/gpu-ab.toml`, because the repos are public. Copies are in [docs/adapters/](docs/adapters/) for [speakrs](docs/adapters/speakrs.toml), [scriptrs](docs/adapters/scriptrs.toml), [sam3rs](docs/adapters/sam3rs.toml) and [sam3rs on Metal](docs/adapters/sam3rs-metal.toml).
 
 ```toml
 name = "scriptrs"                       # used in job names and log entries
@@ -160,10 +176,10 @@ LOG-entry.md      draft LOG.md entry
 just ci   # fmt check, clippy, tests; what CI runs
 ```
 
-To release: commit, `just bump patch` (or `minor`, `major`), commit the bump, push, then `just release` and `just release-watch`. The Release workflow publishes a static `x86_64-unknown-linux-musl` binary and `install.sh`.
+To release: commit, `just bump patch` (or `minor`, `major`), commit the bump, push, then `just release` and `just release-watch`. The Release workflow publishes a static `x86_64-unknown-linux-musl` binary, an `aarch64-apple-darwin` binary and `install.sh`.
 
 [AGENTS.md](AGENTS.md) lists what gpu-ab deliberately leaves out and where those needs belong instead.
 
 ### Tests
 
-Unit tests cover the t-interval, the verdict rule, ABBA order and placeholder expansion. `crates/gpu-ab/tests/end_to_end.rs` runs the CLI against a fake bench script and a fake `nvidia-smi`, with no GPU: an A/A run, an A/B run that accepts a clear win, a broken experiment refused by its hash, one refused by its gate, and a busy GPU that invalidates every arm.
+Unit tests cover the t-interval, the verdict rule, ABBA order and placeholder expansion. `crates/gpu-ab/tests/end_to_end.rs` runs the CLI against a fake bench script and a fake `nvidia-smi` (Linux) or `ioreg` (macOS), with no GPU: an A/A run, an A/B run that accepts a clear win, a broken experiment refused by its hash, one refused by its gate, and a busy GPU that invalidates every arm. CI runs them on both.

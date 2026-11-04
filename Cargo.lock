@@ -435,8 +435,10 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "chrono-tz",
+ "core-foundation-sys",
  "eyre",
  "glob",
+ "libc",
  "regex",
  "serde",
  "serde_json",

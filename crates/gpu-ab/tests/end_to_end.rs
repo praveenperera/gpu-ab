@@ -1,4 +1,5 @@
-//! Runs the CLI end to end against a fake bench script and a fake `nvidia-smi`, no GPU
+//! Runs the CLI end to end against a fake bench script and a fake `nvidia-smi` (Linux) or
+//! `ioreg` (macOS), no GPU
 
 use std::{
     fs,
@@ -19,6 +20,73 @@ case "$1" in
 esac
 exit 0
 "#;
+
+/// Stands in for `ioreg -r -l -w0 -c IOAccelerator` and the power manager's P-state table.
+/// WindowServer gains 10 s of GPU time per call, far more than any arm lasts, and must not
+/// invalidate anything; with `FAKE_GPU_BUSY`, another process gains as much and must. With
+/// `FAKE_GPU_DROP`, a process keeps submitting while its GPU time goes down, as when it
+/// closes a command queue, which must also invalidate the arm
+const FAKE_IOREG: &str = r#"#!/bin/sh
+state="$(dirname "$0")/ioreg.calls"
+n=$(cat "$state" 2>/dev/null || echo 0)
+n=$((n + 1))
+echo $n > "$state"
+case "$*" in
+  *pmgr*) echo '    "voltage-states9" = <000000007d00000000ca9a3be8030000>'; exit 0 ;;
+esac
+cat <<END
++-o AGXAcceleratorG16X  <class AGXAcceleratorG16X, id 0x10000040a, registered, matched, active, busy 0 (1 ms), retain 168>
+    {
+      "PerformanceStatistics" = {"Tiler Utilization %"=1,"Renderer Utilization %"=2,"Device Utilization %"=3}
+      "model" = "Fake Apple GPU"
+      "gpu-core-count" = 20
+      "IOSourceVersion" = "360.34.5"
+    }
+    
+  +-o AGXDeviceUserClient  <class AGXDeviceUserClient, id 0x10000111b, !registered, !matched, active, busy 0, retain 5>
+      {
+        "AppUsage" = ({"API"="Metal","lastSubmittedTime"=1,"accumulatedGPUTime"=$((n * 10000000000))},{"API"="Metal","lastSubmittedTime"=0,"accumulatedGPUTime"=0})
+        "IOUserClientCreator" = "pid 415, WindowServer"
+      }
+    
+  +-o AGXDeviceUserClient  <class AGXDeviceUserClient, id 0x1000012b0, !registered, !matched, active, busy 0, retain 5>
+      {
+        "AppUsage" = ()
+        "IOUserClientCreator" = "pid 647, MenuBarAgent"
+      }
+END
+if [ -n "$FAKE_GPU_DROP" ]; then
+cat <<END
+  +-o AGXDeviceUserClient  <class AGXDeviceUserClient, id 0x1000012b8, !registered, !matched, active, busy 0, retain 5>
+      {
+        "AppUsage" = ({"API"="Metal","lastSubmittedTime"=18446744073709551615,"accumulatedGPUTime"=$((1000000000000 - n * 1000))})
+        "IOUserClientCreator" = "pid 5151, queue closer"
+      }
+END
+fi
+if [ -n "$FAKE_GPU_BUSY" ]; then
+cat <<END
+  +-o AGXDeviceUserClient  <class AGXDeviceUserClient, id 0x1000012b4, !registered, !matched, active, busy 0, retain 5>
+      {
+        "AppUsage" = ({"API"="Metal","lastSubmittedTime"=1,"accumulatedGPUTime"=$((n * 10000000000))})
+        "IOUserClientCreator" = "pid 4242, other job"
+      }
+END
+fi
+exit 0
+"#;
+
+/// What the fake GPU tools put in every log entry's `Env` line
+#[cfg(target_os = "macos")]
+const FAKE_ENV: &str = "Fake Apple GPU (20-core GPU)";
+#[cfg(not(target_os = "macos"))]
+const FAKE_ENV: &str = "CUDA 13.2";
+
+/// How the busy fake process shows up in an invalid arm's reason
+#[cfg(target_os = "macos")]
+const FAKE_BUSY: &str = "of the arm: 4242 other job ";
+#[cfg(not(target_os = "macos"))]
+const FAKE_BUSY: &str = "4242 /usr/bin/other job";
 
 /// A bench whose metric is `base` plus a small wobble from a shared counter, and whose
 /// output file holds `text`
@@ -49,15 +117,20 @@ fingerprint = { hash = ["sh", "-c", "sha256sum {out}/result.txt | cut -c1-64"], 
 "#;
 
 struct Fixture {
-    dir: TempDir,
+    /// Held so the directory is deleted when the fixture drops
+    _dir: TempDir,
+    /// The temp dir's canonical path; on macOS it sits behind the `/var` symlink
+    root: PathBuf,
 }
 
 impl Fixture {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
+        let root = dir.path().canonicalize().unwrap();
+        let root = root.as_path();
         fs::create_dir(root.join("fakebin")).unwrap();
         write_exec(&root.join("fakebin/nvidia-smi"), FAKE_SMI);
+        write_exec(&root.join("fakebin/ioreg"), FAKE_IOREG);
         write_exec(&root.join("ctl.sh"), &bench_script("10.0", "speaker A 0.00 1.50"));
         write_exec(&root.join("fast.sh"), &bench_script("9.5", "speaker A 0.00 1.50"));
         write_exec(&root.join("broken.sh"), &bench_script("9.5", "speaker B 0.00 1.50"));
@@ -66,27 +139,28 @@ impl Fixture {
             ADAPTER.replace("REPO", root.to_str().unwrap()),
         )
         .unwrap();
-        Self { dir }
+        Self {
+            root: root.to_owned(),
+            _dir: dir,
+        }
     }
 
     fn path(&self, name: &str) -> PathBuf {
-        self.dir.path().join(name)
+        self.root.join(name)
     }
 
-    fn gpu_ab(&self, args: &[&str], busy: bool) -> Output {
+    /// Runs gpu-ab with `env` on top, such as `FAKE_GPU_BUSY` for the fake GPU tools
+    fn gpu_ab(&self, args: &[&str], env: &[(&str, &str)]) -> Output {
         let path = format!("{}:{}", self.path("fakebin").display(), std::env::var("PATH").unwrap());
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_gpu-ab"));
-        cmd.args(args).current_dir(self.dir.path()).env("PATH", path);
-        if busy {
-            cmd.env("FAKE_GPU_BUSY", "1");
-        }
-
+        cmd.args(args).current_dir(&self.root).env("PATH", path);
+        cmd.envs(env.iter().copied());
         cmd.output().unwrap()
     }
 
     /// Prepares a run with the given extra args, checks the job spec, runs it, and
     /// returns the run's output and result.json
-    fn prepare_and_run(&self, name: &str, extra: &[&str], busy: bool) -> (Output, Value) {
+    fn prepare_and_run(&self, name: &str, extra: &[&str], env: &[(&str, &str)]) -> (Output, Value) {
         let run_dir = self.path(name);
         let mut args = vec![
             "prepare",
@@ -100,7 +174,7 @@ impl Fixture {
             run_dir.to_str().unwrap(),
         ];
         args.extend_from_slice(extra);
-        let prep = self.gpu_ab(&args, busy);
+        let prep = self.gpu_ab(&args, env);
         assert!(
             prep.status.success(),
             "prepare failed: {}",
@@ -119,7 +193,7 @@ impl Fixture {
             "job must run the frozen gpu-ab copy"
         );
 
-        let out = self.gpu_ab(&["run", run_dir.to_str().unwrap()], busy);
+        let out = self.gpu_ab(&["run", run_dir.to_str().unwrap()], env);
         let result: Value = serde_json::from_str(&fs::read_to_string(run_dir.join("result.json")).unwrap()).unwrap();
         (out, result)
     }
@@ -137,7 +211,7 @@ fn stdout(out: &Output) -> String {
 #[test]
 fn aa_run_measures_noise_and_does_not_accept() {
     let fx = Fixture::new();
-    let (out, result) = fx.prepare_and_run("aa", &["--aa"], false);
+    let (out, result) = fx.prepare_and_run("aa", &["--aa"], &[]);
     assert!(
         out.status.success(),
         "{}{}",
@@ -168,6 +242,13 @@ fn aa_run_measures_noise_and_does_not_accept() {
         .collect();
     assert_eq!(order, "abABBAABBAABBA");
     assert!(arms.iter().all(|a| a["valid"] == true && a["gate_passed"] == true));
+    // CUDA records keep their shape: the Apple fields appear only on macOS
+    let text = fs::read_to_string(fx.path("aa/result.json")).unwrap();
+    for key in ["\"apple\"", "\"os\"", "\"cores\""] {
+        assert_eq!(text.contains(key), cfg!(target_os = "macos"), "{key}");
+    }
+    // the fake P-state table doesn't line up with the real IOReport states, so it's dropped
+    assert!(!text.contains("\"pstates_mhz\""));
     assert!(
         arms.iter()
             .all(|a| Path::new(a["dir"].as_str().unwrap()).join("stdout.txt").exists())
@@ -186,7 +267,7 @@ fn aa_run_measures_noise_and_does_not_accept() {
         "{log}"
     );
     assert!(
-        log.contains("identical on all 14 arms") && log.contains("CUDA 13.2"),
+        log.contains("identical on all 14 arms") && log.contains(FAKE_ENV),
         "{log}"
     );
 
@@ -194,7 +275,7 @@ fn aa_run_measures_noise_and_does_not_accept() {
     let (out, ab) = fx.prepare_and_run(
         "ab",
         &["--exp", "fast.sh", "--noise-from", fx.path("aa").to_str().unwrap()],
-        false,
+        &[],
     );
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     assert_eq!(ab["plan"]["mode"], "A/B");
@@ -209,14 +290,14 @@ fn aa_run_measures_noise_and_does_not_accept() {
     );
 
     // a re-run of a finished directory is refused
-    let again = fx.gpu_ab(&["run", fx.path("ab").to_str().unwrap()], false);
+    let again = fx.gpu_ab(&["run", fx.path("ab").to_str().unwrap()], &[]);
     assert!(!again.status.success());
 }
 
 #[test]
 fn wrong_output_is_refused_without_a_verdict() {
     let fx = Fixture::new();
-    let (out, result) = fx.prepare_and_run("broken", &["--exp", "broken.sh", "--noise", "0.2%"], false);
+    let (out, result) = fx.prepare_and_run("broken", &["--exp", "broken.sh", "--noise", "0.2%"], &[]);
     assert!(!out.status.success(), "a broken experiment must fail the job");
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("output fingerprint") && err.contains("01-w-exp"), "{err}");
@@ -243,7 +324,7 @@ fn failing_gate_is_refused_even_without_a_hash() {
     assert_ne!(adapter, gate_only);
     fs::write(fx.path("adapter.toml"), gate_only).unwrap();
 
-    let (out, result) = fx.prepare_and_run("gate", &["--exp", "broken.sh"], false);
+    let (out, result) = fx.prepare_and_run("gate", &["--exp", "broken.sh"], &[]);
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("gate"));
     assert_eq!(result["status"], "failed");
@@ -252,16 +333,16 @@ fn failing_gate_is_refused_even_without_a_hash() {
 #[test]
 fn other_gpu_process_invalidates_arms() {
     let fx = Fixture::new();
-    let (out, result) = fx.prepare_and_run("busy", &["--exp", "fast.sh", "--noise", "0.2%"], true);
+    let (out, result) = fx.prepare_and_run(
+        "busy",
+        &["--exp", "fast.sh", "--noise", "0.2%"],
+        &[("FAKE_GPU_BUSY", "1")],
+    );
     assert!(out.status.success());
     let arms = result["arms"].as_array().unwrap();
     assert!(arms.iter().all(|a| a["valid"] == false));
-    assert!(
-        arms[0]["invalid_reason"]
-            .as_str()
-            .unwrap()
-            .contains("4242 /usr/bin/other job")
-    );
+    let reason = arms[0]["invalid_reason"].as_str().unwrap();
+    assert!(reason.contains(FAKE_BUSY), "{reason}");
     assert_eq!(result["verdict"]["decision"], "INCONCLUSIVE");
     assert!(
         result["verdict"]["reason"]
@@ -269,4 +350,16 @@ fn other_gpu_process_invalidates_arms() {
             .unwrap()
             .contains("fewer than 2 valid pairs")
     );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn unmeasurable_gpu_use_invalidates_arms() {
+    let fx = Fixture::new();
+    let (out, result) = fx.prepare_and_run("drop", &["--aa"], &[("FAKE_GPU_DROP", "1")]);
+    assert!(out.status.success());
+    let arms = result["arms"].as_array().unwrap();
+    assert!(arms.iter().all(|a| a["valid"] == false));
+    let reason = arms[0]["invalid_reason"].as_str().unwrap();
+    assert!(reason.contains("can't be measured: 5151 queue closer"), "{reason}");
 }

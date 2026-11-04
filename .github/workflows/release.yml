@@ -4,9 +4,11 @@
 #
 # Asset names match install.sh:
 #   gpu-ab-<tag>-x86_64-unknown-linux-musl.tar.gz
+#   gpu-ab-<tag>-aarch64-apple-darwin.tar.gz
 #
-# gpu-ab only runs on the x86_64 Linux NVIDIA hosts. musl makes the binary static, so the copy
-# `gpu-ab prepare` freezes into a run directory runs in any queue job regardless of its glibc
+# gpu-ab runs on the x86_64 Linux NVIDIA hosts and on Apple silicon Macs. musl makes the Linux
+# binary static, so the copy `gpu-ab prepare` freezes into a run directory runs in any queue job
+# regardless of its glibc
 
 name: Release
 
@@ -37,7 +39,14 @@ jobs:
 
   upload-assets:
     needs: create-release
-    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-24.04
+          - target: aarch64-apple-darwin
+            os: macos-15
+    runs-on: ${{ matrix.os }}
     permissions:
       contents: write
     steps:
@@ -46,7 +55,7 @@ jobs:
         with:
           bin: gpu-ab
           package: gpu-ab
-          target: x86_64-unknown-linux-musl
+          target: ${{ matrix.target }}
           archive: $bin-$tag-$target
           tar: unix
           checksum: sha256
