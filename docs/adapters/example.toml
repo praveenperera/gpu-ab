@@ -20,7 +20,10 @@ argv = ["{bin}", "--batch", "8", "--tokens", "512", "--out", "{out}/outputs.json
 metric = { name = "decode tok/s", unit = "tok/s", better = "higher", regex = 'decode: ([0-9.]+) tok/s' }
 
 # every arm's output must hash the same as the first control arm's; keep paths out of the
-# hash command's output, and pass paths as arguments so spaces in them stay safe
+# hash command's output, and pass paths as arguments so spaces in them stay safe. Checks run
+# after the timing as CPU work, so they must not need the GPU. For a run whose outputs are
+# expected to differ, such as a fast mode against parity, don't weaken this to a gate of
+# `true` (refused); prepare that run with --changed-output "<why>" instead
 fingerprint = { hash = ["sh", "-c", "sha256sum < \"$1\"", "sh", "{out}/outputs.json"] }
 
 # the same bench for changes that may move outputs within limits: a gate command that

@@ -213,9 +213,66 @@ impl Fixture {
         cmd.output().unwrap()
     }
 
-    /// Prepares a run with the given extra args, checks the job spec, runs it, and
-    /// returns the run's output and result.json
+    /// Prepares a run with the given extra args, checks the job spec, runs it as the queue
+    /// would, and returns the last command's output and result.json
+    ///
+    /// The queue runs the job's step, then, when prepare printed one, the CPU task that
+    /// checks the outputs after the job succeeds
     fn prepare_and_run(&self, name: &str, extra: &[&str], env: &[(&str, &str)]) -> (Output, Value) {
+        let (prep, run_dir) = self.prepare(name, extra, env);
+        let job: Value = serde_json::from_str(&fs::read_to_string(run_dir.join("job.json")).unwrap()).unwrap();
+        let step: Vec<&str> = job["steps"][0]["command"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a.as_str().unwrap())
+            .collect();
+        assert_eq!(job["preempt"]["mode"], "wait");
+        assert_eq!(job["resource"], "gpu0");
+        assert!(
+            Path::new(step[0]).starts_with(&run_dir),
+            "job must run the frozen gpu-ab copy"
+        );
+        assert_eq!(step[1], "run");
+        assert_eq!(*step.last().unwrap(), run_dir.to_str().unwrap());
+
+        let out = self.gpu_ab(&step[1..], env);
+        let Some(check) = check_task(&prep, &job) else {
+            assert_eq!(
+                step.len(),
+                3,
+                "a run with nothing to check decides in the job: {step:?}"
+            );
+            return (out, read_result(&run_dir));
+        };
+
+        assert_eq!(step[2], "--defer-check", "{step:?}");
+        let timed = read_result(&run_dir);
+        if !out.status.success() {
+            return (out, timed);
+        }
+
+        // the GPU job ends with every arm timed and nothing checked or decided
+        assert_eq!(timed["status"], "timed", "{}", stdout(&out));
+        assert!(timed["verdict"].is_null() && timed["reference_fingerprint"].is_null());
+        assert!(
+            timed["arms"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|a| a["fingerprint"].is_null() && a["gate_passed"].is_null())
+        );
+        assert!(!run_dir.join("LOG-entry.md").exists());
+
+        assert_eq!(check[0], step[0], "the check runs the same frozen gpu-ab");
+        assert_eq!(check[1..], ["check", run_dir.to_str().unwrap()]);
+        let check: Vec<&str> = check.iter().map(String::as_str).collect();
+        let out = self.gpu_ab(&check[1..], env);
+        (out, read_result(&run_dir))
+    }
+
+    /// Runs `gpu-ab prepare` and returns its output and the run directory
+    fn prepare(&self, name: &str, extra: &[&str], env: &[(&str, &str)]) -> (Output, PathBuf) {
         let run_dir = self.path(name);
         let mut args = vec![
             "prepare",
@@ -241,22 +298,32 @@ impl Fixture {
             "{stdout}"
         );
         assert!(stdout.contains("resource job submit --job-id"), "{stdout}");
-
-        let job: Value = serde_json::from_str(&fs::read_to_string(run_dir.join("job.json")).unwrap()).unwrap();
-        let step = &job["steps"][0]["command"];
-        assert_eq!(job["preempt"]["mode"], "wait");
-        assert_eq!(job["resource"], "gpu0");
-        assert_eq!(step[1], "run");
-        assert_eq!(step[2], run_dir.to_str().unwrap());
-        assert!(
-            Path::new(step[0].as_str().unwrap()).starts_with(&run_dir),
-            "job must run the frozen gpu-ab copy"
-        );
-
-        let out = self.gpu_ab(&["run", run_dir.to_str().unwrap()], env);
-        let result: Value = serde_json::from_str(&fs::read_to_string(run_dir.join("result.json")).unwrap()).unwrap();
-        (out, result)
+        (prep, run_dir)
     }
+}
+
+fn read_result(run_dir: &Path) -> Value {
+    serde_json::from_str(&fs::read_to_string(run_dir.join("result.json")).unwrap()).unwrap()
+}
+
+/// The argv after `--` of the `homebased task run` command prepare printed, checking that
+/// it waits for the job; `None` when prepare printed none
+fn check_task(prep: &Output, job: &Value) -> Option<Vec<String>> {
+    let printed = stdout(prep);
+    let line = printed
+        .lines()
+        .map(str::trim)
+        .find(|l| l.starts_with("homebased task run"))?;
+    let job_id = printed
+        .split("--job-id ")
+        .nth(1)
+        .and_then(|rest| rest.split_whitespace().next())
+        .unwrap();
+    assert!(line.contains(&format!("--after {job_id} ")), "{line}");
+    assert!(job["name"].is_string());
+    let (_, argv) = line.split_once(" -- ").unwrap();
+    // the fixture's paths have no characters the printed command would quote
+    Some(argv.split_whitespace().map(str::to_owned).collect())
 }
 
 fn write_exec(path: &Path, text: &str) {
@@ -406,20 +473,155 @@ fn adapter_names_resolve_through_the_config_dir_or_a_pattern() {
 #[test]
 fn wrong_output_is_refused_without_a_verdict() {
     let fx = Fixture::new();
+    // the queue path: the GPU job times every arm, then the check task refuses the run
     let (out, result) = fx.prepare_and_run("broken", &["--exp", "broken.sh", "--noise", "0.2%"], &[]);
-    assert!(!out.status.success(), "a broken experiment must fail the job");
+    assert!(!out.status.success(), "a broken experiment must fail the check task");
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("output fingerprint") && err.contains("01-w-exp"), "{err}");
 
     assert_eq!(result["status"], "failed");
     assert!(result["verdict"].is_null() && result["stats"].is_null());
-    assert_eq!(
-        result["arms"].as_array().unwrap().len(),
-        1,
-        "only the first control arm passed"
+    let arms = result["arms"].as_array().unwrap();
+    assert_eq!(arms.len(), 14, "every arm was timed before the check");
+    assert!(arms[0]["fingerprint"].is_string() && arms[0]["gate_passed"] == true);
+    assert!(
+        arms[1..].iter().all(|a| a["fingerprint"].is_null()),
+        "the check stops at the first mismatch"
     );
     let log = fs::read_to_string(fx.path("broken/LOG-entry.md")).unwrap();
-    assert!(log.contains("refused") && !log.contains("ACCEPT"), "{log}");
+    assert!(
+        log.contains("refused") && log.contains("after 14 timed arms, 1 of them checked") && !log.contains("ACCEPT"),
+        "{log}"
+    );
+    // a settled run can't be checked again
+    let again = fx.gpu_ab(&["check", fx.path("broken").to_str().unwrap()], &[]);
+    assert!(!again.status.success());
+    assert!(String::from_utf8_lossy(&again.stderr).contains("has status failed"));
+
+    // run directly, without deferring, it is refused with the same report
+    let (_, run_dir) = fx.prepare("direct", &["--exp", "broken.sh", "--noise", "0.2%"], &[]);
+    let direct = fx.gpu_ab(&["run", run_dir.to_str().unwrap()], &[]);
+    assert!(!direct.status.success());
+    let direct_err = String::from_utf8_lossy(&direct.stderr).replace("/direct/", "/broken/");
+    assert_eq!(err.lines().next(), direct_err.lines().next(), "{direct_err}");
+    let direct_result = read_result(&run_dir);
+    assert_eq!(direct_result["status"], "failed");
+    assert_eq!(
+        direct_result["error"].as_str().unwrap().replace("/direct/", "/broken/"),
+        result["error"].as_str().unwrap()
+    );
+}
+
+#[test]
+fn changed_output_run_is_timed_without_comparing_outputs() {
+    let fx = Fixture::new();
+    let reason = "fast mode relabels speakers";
+    // broken.sh writes different output from the control and is 5% faster
+    let (out, result) = fx.prepare_and_run(
+        "fastmode",
+        &["--exp", "broken.sh", "--noise", "0.2%", "--changed-output", reason],
+        &[],
+    );
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(result["status"], "complete");
+    assert_eq!(result["plan"]["output"]["check"], "changed");
+    assert_eq!(result["plan"]["output"]["reason"], reason);
+    assert_eq!(result["verdict"]["decision"], "ACCEPT", "{}", result["verdict"]);
+    assert!(result["reference_fingerprint"].is_null());
+    let arms = result["arms"].as_array().unwrap();
+    assert_eq!(arms.len(), 14);
+    assert!(
+        arms.iter()
+            .all(|a| a["fingerprint"].is_null() && a["gate_passed"].is_null())
+    );
+    // no hash or gate ran
+    assert!(arms.iter().all(|a| {
+        let dir = Path::new(a["dir"].as_str().unwrap());
+        !dir.join("fingerprint.txt").exists() && !dir.join("gate.txt").exists()
+    }));
+
+    let said = format!("outputs NOT compared: changed-output run ({reason})");
+    let log = fs::read_to_string(fx.path("fastmode/LOG-entry.md")).unwrap();
+    assert!(log.contains(&format!("- Accuracy: {said}")), "{log}");
+    assert!(!log.contains("identical on all"), "{log}");
+    let printed = stdout(&out);
+    assert!(printed.contains("outputs were NOT compared"), "{printed}");
+
+    // the mode must be chosen with a reason, and never for an A/A run
+    let out = fx.gpu_ab(
+        &[
+            "prepare",
+            "--adapter",
+            "adapter.toml",
+            "--label",
+            "blank",
+            "--ctl",
+            "ctl.sh",
+            "--exp",
+            "fast.sh",
+            "--changed-output",
+            " ",
+            "--run-dir",
+            "blank",
+        ],
+        &[],
+    );
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("must say why"));
+    let out = fx.gpu_ab(
+        &[
+            "prepare",
+            "--adapter",
+            "adapter.toml",
+            "--label",
+            "aacx",
+            "--ctl",
+            "ctl.sh",
+            "--aa",
+            "--changed-output",
+            reason,
+            "--run-dir",
+            "aacx",
+        ],
+        &[],
+    );
+    assert!(!out.status.success());
+    assert!(!fx.path("blank").exists() && !fx.path("aacx").exists());
+}
+
+#[test]
+fn a_check_that_checks_nothing_is_refused() {
+    let fx = Fixture::new();
+    let adapter = fs::read_to_string(fx.path("adapter.toml")).unwrap();
+    for gate in [r#"["true"]"#, r#"["/usr/bin/true"]"#, r#"["sh", "-c", "exit 0"]"#] {
+        let no_op = adapter.replace(
+            r#"gate = ["cmp", "{out}/result.txt", "{ctl_out}/result.txt"]"#,
+            &format!("gate = {gate}"),
+        );
+        assert_ne!(adapter, no_op);
+        fs::write(fx.path("adapter.toml"), no_op).unwrap();
+        let out = fx.gpu_ab(
+            &[
+                "prepare",
+                "--adapter",
+                "adapter.toml",
+                "--label",
+                "noop",
+                "--ctl",
+                "ctl.sh",
+                "--aa",
+                "--run-dir",
+                "noop",
+            ],
+            &[],
+        );
+        assert!(!out.status.success(), "{gate}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains("checks nothing") && err.contains("--changed-output"),
+            "{err}"
+        );
+    }
 }
 
 #[test]
