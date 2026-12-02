@@ -19,7 +19,8 @@ use crate::{
 };
 
 pub const PLAN_FILE: &str = "plan.json";
-const PLAN_VERSION: u32 = 1;
+/// Version 2 added [`Plan::output`] and moved output checks after the timed arms
+const PLAN_VERSION: u32 = 2;
 
 /// A/A compares the control with a copy of itself to measure paired noise
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -28,6 +29,29 @@ pub enum Mode {
     AA,
     #[serde(rename = "A/B")]
     AB,
+}
+
+/// Whether the run compares arm outputs, chosen at prepare time
+///
+/// The default compares every arm with the first control arm through the bench's
+/// fingerprint. A changed-output run, such as a fast mode against a parity build, times
+/// arms whose outputs are expected to differ and compares nothing; it must say why, and
+/// its records and log entry say outputs were not compared
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(tag = "check", rename_all = "snake_case")]
+pub enum OutputCheck {
+    /// Every arm's output must pass the bench's fingerprint against the control's
+    #[default]
+    Identical,
+    /// Outputs are expected to differ, so arms are timed only
+    Changed { reason: String },
+}
+
+impl OutputCheck {
+    /// Whether arm outputs are compared at all
+    pub fn compares(&self) -> bool {
+        matches!(self, OutputCheck::Identical)
+    }
 }
 
 /// An A/A noise figure: the standard deviation of per-pair ratios, as a fraction
@@ -71,6 +95,9 @@ pub struct Plan {
     pub control_env: BTreeMap<String, String>,
     pub experiment_env: BTreeMap<String, String>,
     pub noise: Option<Noise>,
+    /// Whether arm outputs are compared; plans from before version 2 always compared them
+    #[serde(default)]
+    pub output: OutputCheck,
     pub job: JobSettings,
     /// Frozen copy of gpu-ab itself, which the job runs
     pub runner: Frozen,
@@ -92,6 +119,7 @@ pub struct PrepareOptions {
     pub control_env: BTreeMap<String, String>,
     pub experiment_env: BTreeMap<String, String>,
     pub noise: Option<Noise>,
+    pub output: OutputCheck,
     pub run_dir: PathBuf,
     pub resource: String,
     pub priority: String,
@@ -111,6 +139,18 @@ pub fn prepare(opts: &PrepareOptions) -> Result<Plan> {
 
     if opts.label.is_empty() || opts.label.contains(char::is_whitespace) {
         bail!("label must be one non-empty word, got {:?}", opts.label);
+    }
+
+    match (&opts.output, &opts.experiment) {
+        (OutputCheck::Changed { reason }, _) if reason.trim().is_empty() => {
+            bail!("a changed-output run must say why its outputs differ")
+        }
+        (OutputCheck::Changed { .. }, None) => {
+            bail!(
+                "an A/A run times the control against itself, so its outputs must match; drop the changed-output mode"
+            )
+        }
+        _ => {}
     }
 
     if opts.run_dir.exists() {
@@ -179,6 +219,7 @@ pub fn prepare(opts: &PrepareOptions) -> Result<Plan> {
         control_env: opts.control_env.clone(),
         experiment_env: opts.experiment_env.clone(),
         noise: opts.noise.clone(),
+        output: opts.output.clone(),
         job: JobSettings {
             id: Uuid::new_v4(),
             resource: opts.resource.clone(),

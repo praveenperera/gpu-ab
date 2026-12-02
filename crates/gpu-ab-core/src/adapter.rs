@@ -104,7 +104,9 @@ impl Better {
 /// How each arm's output is checked against the control's
 ///
 /// With `hash`, the command's trimmed stdout must equal the reference control arm's. With
-/// `gate`, the command must exit 0. Both may be set; at least one must be
+/// `gate`, the command must exit 0. Both may be set; at least one must be, and neither may
+/// be a command that checks nothing, such as `true`. A run whose outputs are expected to
+/// differ says so with [`crate::plan::OutputCheck::Changed`] instead
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FingerprintSpec {
@@ -199,6 +201,14 @@ impl Bench {
             if cmd.is_empty() || cmd[0].is_empty() {
                 bail!("fingerprint commands must name a program");
             }
+
+            // a check that always passes compares nothing while the log claims it did
+            if is_no_op(cmd) {
+                bail!(
+                    "fingerprint command {cmd:?} checks nothing; for outputs that are expected to \
+                     differ, prepare the run with --changed-output instead"
+                );
+            }
         }
 
         // expand every templated string once so typos in placeholders fail at prepare time
@@ -217,6 +227,20 @@ impl Bench {
 
         Ok(())
     }
+}
+
+/// Whether a command always succeeds without looking at anything, such as `true`
+fn is_no_op(cmd: &[String]) -> bool {
+    let program = Path::new(&cmd[0])
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default();
+    let shell_body = match (program, cmd.get(1).map(String::as_str)) {
+        ("sh" | "bash" | "zsh", Some("-c")) => cmd.get(2).map(|b| b.trim()),
+        _ => None,
+    };
+    let no_op = |s: &str| matches!(s, "true" | ":" | "exit 0");
+    (cmd.len() == 1 && no_op(program)) || shell_body.is_some_and(no_op)
 }
 
 /// Placeholder values for one arm

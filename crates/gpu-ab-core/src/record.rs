@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     gpu::{AppleArm, Environment, GpuSnapshot},
-    plan::{Mode, Noise, Plan},
+    plan::{Mode, Noise, OutputCheck, Plan},
     schedule::{Arm, Slot},
     stats::{PairStats, pair_stats},
     time::{heading_ct, heading_from, now_ct},
@@ -25,9 +25,22 @@ pub const LOG_FILE: &str = "LOG-entry.md";
 #[serde(rename_all = "lowercase")]
 pub enum Status {
     Running,
+    /// Every arm timed; the outputs wait for `gpu-ab check`, and there is no verdict yet
+    Timed,
     Complete,
     /// Stopped by a failed command or an output mismatch; no verdict
     Failed,
+}
+
+impl std::fmt::Display for Status {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Status::Running => "running",
+            Status::Timed => "timed",
+            Status::Complete => "complete",
+            Status::Failed => "failed",
+        })
+    }
 }
 
 /// Everything a run measured and decided
@@ -51,7 +64,10 @@ pub struct RunResult {
     pub verdict: Option<Verdict>,
 }
 
-/// One completed bench arm whose output passed its check
+/// One completed bench arm
+///
+/// Its output is checked after every arm is timed, so `fingerprint` and `gate_passed`
+/// stay unset until that check reaches it, and always in a changed-output run
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ArmRecord {
     pub slot: Slot,
@@ -61,7 +77,7 @@ pub struct ArmRecord {
     /// Wall time of the whole arm, including model load
     pub wall_s: f64,
     pub fingerprint: Option<String>,
-    /// Whether the gate passed; `None` when the bench has no gate
+    /// Whether the gate passed; `None` when the bench has no gate or the arm is unchecked
     pub gate_passed: Option<bool>,
     /// False when another process was on the GPU before or after the arm, or, on Apple
     /// silicon, used it during an arm whose bench used the GPU itself
@@ -120,7 +136,7 @@ impl RunResult {
             self.run_dir.join(RESULT_FILE),
             serde_json::to_string_pretty(self)? + "\n",
         )?;
-        if self.status != Status::Running {
+        if matches!(self.status, Status::Complete | Status::Failed) {
             fs::write(self.run_dir.join(LOG_FILE), self.log_entry())?;
         }
 
@@ -182,6 +198,7 @@ impl RunResult {
 
         let title = match (self.status, plan.mode, &self.stats, &self.verdict) {
             (Status::Failed | Status::Running, _, _, _) => format!("{bench}: refused, {}", self.error_head()),
+            (Status::Timed, _, _, _) => format!("{bench}: timed, outputs not checked yet"),
             (_, Mode::AA, Some(st), Some(v)) => format!("{bench} A/A: noise {}, {}", pct(st.sd), v.decision),
             (_, Mode::AB, Some(st), Some(v)) => {
                 format!("{bench}: {}, x{:.3} {}", v.decision, st.mean, plan.bench.metric.name)
@@ -210,10 +227,26 @@ impl RunResult {
             short(&plan.experiment.sha256)
         );
 
-        if self.status != Status::Complete {
+        if self.status == Status::Timed {
             let _ = writeln!(
                 s,
-                "- Refused in {job} after {} checked arms: {}",
+                "- Timed {} arms in {job}; run `gpu-ab check {}` to check their outputs and decide",
+                self.arms.len(),
+                self.run_dir.display()
+            );
+            let _ = writeln!(s, "- Record: {}", self.run_dir.join(RESULT_FILE).display());
+            return s;
+        }
+
+        if self.status != Status::Complete {
+            let checked = self
+                .arms
+                .iter()
+                .filter(|a| a.fingerprint.is_some() || a.gate_passed.is_some())
+                .count();
+            let _ = writeln!(
+                s,
+                "- Refused in {job} after {} timed arms, {checked} of them checked: {}",
                 self.arms.len(),
                 self.error.as_deref().unwrap_or("run did not finish")
             );
@@ -274,15 +307,22 @@ impl RunResult {
 
         let checked = self.arms.len();
         let mut acc = Vec::new();
-        if let Some(fp) = &self.reference_fingerprint {
-            acc.push(format!(
-                "output fingerprint {} identical on all {checked} arms",
-                short(fp)
-            ));
-        }
+        match &plan.output {
+            OutputCheck::Changed { reason } => {
+                acc.push(format!("outputs NOT compared: changed-output run ({reason})"));
+            }
+            OutputCheck::Identical => {
+                if let Some(fp) = &self.reference_fingerprint {
+                    acc.push(format!(
+                        "output fingerprint {} identical on all {checked} arms",
+                        short(fp)
+                    ));
+                }
 
-        if plan.bench.fingerprint.gate.is_some() {
-            acc.push(format!("gate passed on all {checked} arms"));
+                if plan.bench.fingerprint.gate.is_some() {
+                    acc.push(format!("gate passed on all {checked} arms"));
+                }
+            }
         }
 
         let _ = writeln!(s, "- Accuracy: {}", acc.join("; "));

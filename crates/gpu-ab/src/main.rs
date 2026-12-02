@@ -13,9 +13,9 @@ use eyre::{Result, WrapErr, bail, eyre};
 use gpu_ab::{
     adapter::Adapter,
     job,
-    plan::{Mode, Noise, PrepareOptions, prepare},
+    plan::{Mode, Noise, OutputCheck, PrepareOptions, prepare},
     record::{LOG_FILE, RESULT_FILE, RunResult, Status, noise_from_result},
-    run::execute,
+    run::{CheckPhase, check, execute},
     schedule::abba,
     time::stamp_ct,
     verdict::MIN_PAIRS,
@@ -32,8 +32,16 @@ struct Cli {
 enum Cmd {
     /// Freeze the binaries into a new run directory and write plan.json and job.json
     Prepare(Box<PrepareArgs>),
-    /// Run every arm of a prepared run; this is the queue job's step
-    Run { run_dir: PathBuf },
+    /// Run every arm of a prepared run, then check their outputs and decide
+    Run {
+        run_dir: PathBuf,
+        /// Stop once every arm is timed, leaving the output checks to `gpu-ab check`, so a
+        /// queue job can release the GPU before they run; job.json does this
+        #[arg(long)]
+        defer_check: bool,
+    },
+    /// Check the outputs of a run timed with `run --defer-check`, then decide
+    Check { run_dir: PathBuf },
     /// Print a finished run's LOG entry, optionally re-deciding with another noise figure
     Report {
         run_dir: PathBuf,
@@ -82,6 +90,11 @@ struct PrepareArgs {
     /// Extra environment for experiment arms, KEY=VALUE
     #[arg(long = "exp-env", value_parser = parse_kv)]
     exp_env: Vec<(String, String)>,
+    /// Time a control and experiment whose outputs are expected to differ, such as a fast
+    /// mode against a parity build, without comparing them; REASON says why and goes in
+    /// every record and log entry
+    #[arg(long, value_name = "REASON", conflicts_with = "aa")]
+    changed_output: Option<String>,
     #[command(flatten)]
     noise: NoiseArgs,
     /// Run directory; default _scratch/gpu-ab/<repo>-<bench>-<label>-<time> under the
@@ -137,7 +150,8 @@ fn main() -> ExitCode {
 fn run(cli: Cli) -> Result<ExitCode> {
     match cli.command {
         Cmd::Prepare(args) => cmd_prepare(*args).map(|()| ExitCode::SUCCESS),
-        Cmd::Run { run_dir } => cmd_run(&run_dir),
+        Cmd::Run { run_dir, defer_check } => cmd_run(&run_dir, defer_check),
+        Cmd::Check { run_dir } => cmd_check(&run_dir),
         Cmd::Report { run_dir, noise } => cmd_report(&run_dir, &noise).map(|()| ExitCode::SUCCESS),
     }
 }
@@ -166,6 +180,10 @@ fn cmd_prepare(args: PrepareArgs) -> Result<()> {
         control_env: args.ctl_env.into_iter().collect::<BTreeMap<_, _>>(),
         experiment_env: args.exp_env.into_iter().collect::<BTreeMap<_, _>>(),
         noise: args.noise.resolve()?,
+        output: match args.changed_output {
+            Some(reason) => OutputCheck::Changed { reason },
+            None => OutputCheck::Identical,
+        },
         run_dir,
         resource: args.resource,
         priority: args.priority,
@@ -206,21 +224,46 @@ fn cmd_prepare(args: PrepareArgs) -> Result<()> {
         None => {}
     }
 
+    match &plan.output {
+        OutputCheck::Identical => println!("  outputs  checked against the first control arm after every arm is timed"),
+        OutputCheck::Changed { reason } => println!("  outputs  NOT compared: changed-output run ({reason})"),
+    }
+
     // the queue is optional: the frozen gpu-ab copy runs the same way under any scheduler
     println!(
         "\nrun on an otherwise idle GPU with:\n  {} run {}",
         job::shell_quote(&plan.runner.path.display().to_string()),
         job::shell_quote(&run_dir.display().to_string())
     );
-    println!(
-        "or submit to a homebased queue with:\n  {}",
-        job::submit_command(&plan, &run_dir)
-    );
+    match job::check_command(&plan, &run_dir) {
+        Some(check) => println!(
+            "or submit to a homebased queue with these two commands, the GPU job and then the \
+             CPU task that checks its outputs once it succeeds:\n  {}\n  {check}",
+            job::submit_command(&plan, &run_dir)
+        ),
+        None => println!(
+            "or submit to a homebased queue with:\n  {}",
+            job::submit_command(&plan, &run_dir)
+        ),
+    }
     Ok(())
 }
 
-fn cmd_run(run_dir: &Path) -> Result<ExitCode> {
-    let result = match execute(run_dir, &mut |line| println!("{line}")) {
+fn cmd_run(run_dir: &Path, defer_check: bool) -> Result<ExitCode> {
+    let phase = if defer_check {
+        CheckPhase::Deferred
+    } else {
+        CheckPhase::AfterTiming
+    };
+    finish(run_dir, execute(run_dir, phase, &mut |line| println!("{line}")))
+}
+
+fn cmd_check(run_dir: &Path) -> Result<ExitCode> {
+    finish(run_dir, check(run_dir, &mut |line| println!("{line}")))
+}
+
+fn finish(run_dir: &Path, outcome: Result<RunResult>) -> Result<ExitCode> {
+    let result = match outcome {
         Ok(result) => result,
         Err(err) => {
             eprintln!("gpu-ab: run refused: {err:#}");
@@ -231,6 +274,11 @@ fn cmd_run(run_dir: &Path) -> Result<ExitCode> {
             return Ok(ExitCode::FAILURE);
         }
     };
+
+    if result.status == Status::Timed {
+        println!("wrote {}", result.run_dir.join(RESULT_FILE).display());
+        return Ok(ExitCode::SUCCESS);
+    }
 
     print_summary(&result);
     print_wrote(&result);
@@ -280,6 +328,9 @@ fn print_wrote(result: &RunResult) {
 fn print_summary(result: &RunResult) {
     if let Some(v) = &result.verdict {
         println!("\n{}: {}", v.decision, v.reason);
+        if let OutputCheck::Changed { reason } = &result.plan.output {
+            println!("outputs were NOT compared: changed-output run ({reason})");
+        }
     }
 
     println!("\n{}", result.log_entry());

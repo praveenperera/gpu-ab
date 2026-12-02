@@ -1,5 +1,9 @@
-//! Executes a prepared run: every arm back to back, each one checked before its timing
-//! counts
+//! Executes a prepared run: every arm back to back, then every arm's output checked
+//! before any timing counts
+//!
+//! Timing and checking are separate phases so a queue job can hand the GPU back as soon
+//! as the last arm ends and run the checks, which can take many CPU seconds per arm, as
+//! a CPU task afterwards. Every arm's output stays in its `out/` until then
 
 use std::{
     collections::BTreeMap,
@@ -15,7 +19,7 @@ use regex::Regex;
 use crate::{
     adapter::{MetricSpec, Vars},
     gpu::{self, AppleArm, BenchSampler, GpuSnapshot},
-    plan::Plan,
+    plan::{OutputCheck, Plan},
     record::{ArmRecord, RunResult, Status},
     schedule::{Arm, Slot, abba},
     time::now_ct,
@@ -24,12 +28,21 @@ use crate::{
 /// sha256 of empty input: a hash command whose glob matched nothing prints this
 const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
-/// Runs every arm of the plan in `run_dir`, writing `result.json` as it goes and
-/// `LOG-entry.md` at the end
+/// When a run checks its arms' outputs
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckPhase {
+    /// Right after the last timed arm, in the same process
+    AfterTiming,
+    /// Later, through [`check`]; the run stops at status `timed`
+    Deferred,
+}
+
+/// Runs every arm of the plan in `run_dir`, writing `result.json` as it goes, then checks
+/// the outputs and decides unless `phase` defers the checks
 ///
 /// A failed command or an output mismatch stops the run: the result is written with
 /// status `failed` and the error is returned. `progress` receives one line per arm
-pub fn execute(run_dir: &Path, progress: &mut dyn FnMut(&str)) -> Result<RunResult> {
+pub fn execute(run_dir: &Path, phase: CheckPhase, progress: &mut dyn FnMut(&str)) -> Result<RunResult> {
     let run_dir = run_dir
         .canonicalize()
         .wrap_err_with(|| format!("run directory {}", run_dir.display()))?;
@@ -44,29 +57,63 @@ pub fn execute(run_dir: &Path, progress: &mut dyn FnMut(&str)) -> Result<RunResu
 
     fs::create_dir(&arms_dir)?;
     let mut result = RunResult::new(plan, run_dir);
-    match run_arms(&mut result, progress) {
-        Ok(()) => {
-            result.status = Status::Complete;
-            result.finished = Some(now_ct());
-            result.summarize(None);
-            result.write()?;
-            Ok(result)
-        }
-        Err(err) => {
-            result.status = Status::Failed;
-            result.error = Some(format!("{err:#}"));
-            result.finished = Some(now_ct());
-            result.write()?;
-            Err(err)
-        }
+    if let Err(err) = run_arms(&mut result, progress) {
+        return fail(result, err);
     }
+
+    if phase == CheckPhase::Deferred && result.plan.output.compares() {
+        result.status = Status::Timed;
+        result.write()?;
+        progress(&format!(
+            "timed {} arms; outputs are checked by `gpu-ab check {}`",
+            result.arms.len(),
+            result.run_dir.display()
+        ));
+        return Ok(result);
+    }
+
+    check_and_decide(result, progress)
 }
 
-/// The control arm every other arm's output is compared with
-struct Reference {
-    label: String,
-    out: PathBuf,
-    fingerprint: Option<String>,
+/// Checks the outputs of a run that stopped at status `timed`, then decides
+///
+/// A mismatch fails the run exactly as it would have inside `execute`
+pub fn check(run_dir: &Path, progress: &mut dyn FnMut(&str)) -> Result<RunResult> {
+    let run_dir = run_dir
+        .canonicalize()
+        .wrap_err_with(|| format!("run directory {}", run_dir.display()))?;
+    let result = RunResult::load(&run_dir)?;
+    if result.status != Status::Timed {
+        bail!(
+            "{} has status {}; only a run timed with `run --defer-check` waits for its check",
+            run_dir.display(),
+            result.status
+        );
+    }
+
+    check_and_decide(result, progress)
+}
+
+fn check_and_decide(mut result: RunResult, progress: &mut dyn FnMut(&str)) -> Result<RunResult> {
+    match check_outputs(&mut result) {
+        Ok(Some(line)) => progress(&line),
+        Ok(None) => {}
+        Err(err) => return fail(result, err),
+    }
+
+    result.status = Status::Complete;
+    result.finished = Some(now_ct());
+    result.summarize(None);
+    result.write()?;
+    Ok(result)
+}
+
+fn fail(mut result: RunResult, err: eyre::Report) -> Result<RunResult> {
+    result.status = Status::Failed;
+    result.error = Some(format!("{err:#}"));
+    result.finished = Some(now_ct());
+    result.write()?;
+    Err(err)
 }
 
 fn run_arms(result: &mut RunResult, progress: &mut dyn FnMut(&str)) -> Result<()> {
@@ -74,11 +121,13 @@ fn run_arms(result: &mut RunResult, progress: &mut dyn FnMut(&str)) -> Result<()
     result.write()?;
 
     let slots = abba(result.plan.warmup, result.plan.pairs);
+    if slots.first().is_some_and(|s| s.arm != Arm::Control) {
+        bail!("the first arm must be a control arm");
+    }
+
     let total = slots.len();
-    let mut reference: Option<Reference> = None;
     for slot in slots {
-        let arm = run_arm(result, &slot, &mut reference)
-            .wrap_err_with(|| format!("arm {} ({})", slot.label(), slot.arm.short()))?;
+        let arm = run_arm(result, &slot).wrap_err_with(|| format!("arm {} ({})", slot.label(), slot.arm.short()))?;
         progress(&format!(
             "[{:>2}/{total}] {:<10} {} {:.4}{}  wall {:.1}s{}",
             slot.index + 1,
@@ -99,7 +148,6 @@ fn run_arms(result: &mut RunResult, progress: &mut dyn FnMut(&str)) -> Result<()
                 .map(|r| format!("  INVALID: {r}"))
                 .unwrap_or_default(),
         ));
-        result.reference_fingerprint = reference.as_ref().and_then(|r| r.fingerprint.clone());
         result.arms.push(arm);
         result.write()?;
     }
@@ -107,37 +155,61 @@ fn run_arms(result: &mut RunResult, progress: &mut dyn FnMut(&str)) -> Result<()
     Ok(())
 }
 
-fn run_arm(result: &RunResult, slot: &Slot, reference: &mut Option<Reference>) -> Result<ArmRecord> {
-    let plan = &result.plan;
-    let bench = &plan.bench;
+/// What an arm's commands see: placeholders, working directory and environment
+struct ArmContext {
+    vars: Vars,
+    cwd: PathBuf,
+    env: BTreeMap<String, String>,
+}
+
+impl ArmContext {
+    /// `ctl_out` is the reference control arm's `out/`, the arm's own for the first arm
+    fn new(result: &RunResult, slot: &Slot, ctl_out: Option<&Path>) -> Result<Self> {
+        let plan = &result.plan;
+        let arm_dir = arm_dir(result, slot);
+        let out = arm_dir.join("out");
+        let (frozen, arm_env) = plan.arm(slot.arm);
+        let mut vars = Vars::new();
+        vars.set("bin", path_str(&frozen.path))
+            .set("out", path_str(&out))
+            .set("arm_dir", path_str(&arm_dir))
+            .set("stdout", path_str(&arm_dir.join("stdout.txt")))
+            .set("ctl_out", path_str(ctl_out.unwrap_or(&out)))
+            .set("run_dir", path_str(&result.run_dir))
+            .set("repo", path_str(&plan.repo));
+
+        let cwd = match &plan.bench.cwd {
+            Some(c) => PathBuf::from(vars.expand(c)?),
+            None => plan.repo.clone(),
+        };
+        let env = plan
+            .bench
+            .env
+            .iter()
+            .chain(arm_env)
+            .map(|(k, v)| Ok((k.clone(), vars.expand(v)?)))
+            .collect::<Result<BTreeMap<_, _>>>()?;
+        Ok(Self { vars, cwd, env })
+    }
+}
+
+fn arm_dir(result: &RunResult, slot: &Slot) -> PathBuf {
+    result.run_dir.join("arms").join(slot.label())
+}
+
+/// Runs one arm and reads its metric; its output is checked later, by [`check_outputs`]
+fn run_arm(result: &RunResult, slot: &Slot) -> Result<ArmRecord> {
+    let bench = &result.plan.bench;
     let label = slot.label();
-    let arm_dir = result.run_dir.join("arms").join(&label);
-    let out = arm_dir.join("out");
-    fs::create_dir_all(&out)?;
+    let arm_dir = arm_dir(result, slot);
+    fs::create_dir_all(arm_dir.join("out"))?;
     let stdout_path = arm_dir.join("stdout.txt");
     let stderr_path = arm_dir.join("stderr.txt");
 
-    let (frozen, arm_env) = plan.arm(slot.arm);
-    let mut vars = Vars::new();
-    vars.set("bin", path_str(&frozen.path))
-        .set("out", path_str(&out))
-        .set("arm_dir", path_str(&arm_dir))
-        .set("stdout", path_str(&stdout_path))
-        .set("ctl_out", path_str(reference.as_ref().map_or(&out, |r| &r.out)))
-        .set("run_dir", path_str(&result.run_dir))
-        .set("repo", path_str(&plan.repo));
-
+    // the first arm is the reference control, whose own out/ is its {ctl_out}
+    let ctl_out = result.arms.first().map(|a| a.dir.join("out"));
+    let ArmContext { vars, cwd, env } = ArmContext::new(result, slot, ctl_out.as_deref())?;
     let argv = vars.expand_all(&bench.argv)?;
-    let cwd = match &bench.cwd {
-        Some(c) => PathBuf::from(vars.expand(c)?),
-        None => plan.repo.clone(),
-    };
-    let env = bench
-        .env
-        .iter()
-        .chain(arm_env)
-        .map(|(k, v)| Ok((k.clone(), vars.expand(v)?)))
-        .collect::<Result<BTreeMap<_, _>>>()?;
 
     let gpu_before = gpu::snapshot()?;
     let started = Instant::now();
@@ -172,26 +244,96 @@ fn run_arm(result: &RunResult, slot: &Slot, reference: &mut Option<Reference>) -
         bail!("bench exited with {status}; stderr tail:\n{}", tail(&stderr_path, 15));
     }
 
-    let mut fingerprint = None;
-    if let Some(cmd) = &bench.fingerprint.hash {
-        let fp = hash_output(&vars.expand_all(cmd)?, &cwd, &env, &arm_dir)?;
-        match reference {
-            Some(Reference {
-                label: ref_label,
-                fingerprint: Some(want),
-                ..
-            }) if *want != fp => bail!(
-                "output fingerprint {} differs from the control's {} (arm {ref_label}); \
-                 refusing to time a run whose output changed. Compare {} with the control arm's out/",
-                short(&fp),
-                short(want),
-                out.display(),
-            ),
-            _ => fingerprint = Some(fp),
-        }
+    let metric = read_metric(&bench.metric, &vars).wrap_err("reading the metric")?;
+    let invalid_reason = other_processes(&gpu_before, "before")
+        .or_else(|| other_processes(&gpu_after, "after"))
+        .or_else(|| apple.as_ref().and_then(AppleArm::invalid_reason));
+    Ok(ArmRecord {
+        slot: slot.clone(),
+        label,
+        dir: arm_dir,
+        metric,
+        wall_s,
+        fingerprint: None,
+        gate_passed: None,
+        valid: invalid_reason.is_none(),
+        invalid_reason,
+        gpu_before,
+        gpu_after,
+        apple,
+    })
+}
+
+/// Checks every timed arm's output against the first control arm's, in arm order, and
+/// returns a line for the progress log
+///
+/// The first failing arm stops the check with an error naming it. A changed-output run
+/// compares nothing and returns `None`
+fn check_outputs(result: &mut RunResult) -> Result<Option<String>> {
+    if let OutputCheck::Changed { .. } = &result.plan.output {
+        return Ok(None);
     }
 
-    let gate_passed = match &bench.fingerprint.gate {
+    let Some(first) = result.arms.first() else {
+        bail!("no timed arms to check");
+    };
+    let (ref_label, ref_out) = (first.label.clone(), first.dir.join("out"));
+    let started = Instant::now();
+    for i in 0..result.arms.len() {
+        let slot = result.arms[i].slot.clone();
+        let reference = result.reference_fingerprint.clone();
+        let (fingerprint, gate_passed) = check_arm(result, &slot, &ref_out, &ref_label, reference.as_deref())
+            .wrap_err_with(|| format!("arm {} ({})", slot.label(), slot.arm.short()))?;
+        if i == 0 {
+            result.reference_fingerprint = fingerprint.clone();
+        }
+
+        let arm = &mut result.arms[i];
+        arm.fingerprint = fingerprint;
+        arm.gate_passed = gate_passed;
+    }
+
+    Ok(Some(format!(
+        "checked {} arms' outputs against {ref_label} in {:.1}s",
+        result.arms.len(),
+        started.elapsed().as_secs_f64()
+    )))
+}
+
+/// Runs the hash and gate commands on one arm's output
+fn check_arm(
+    result: &RunResult,
+    slot: &Slot,
+    ref_out: &Path,
+    ref_label: &str,
+    reference: Option<&str>,
+) -> Result<(Option<String>, Option<bool>)> {
+    let fp_spec = &result.plan.bench.fingerprint;
+    let arm_dir = arm_dir(result, slot);
+    let out = arm_dir.join("out");
+    let ArmContext { vars, cwd, env } = ArmContext::new(result, slot, Some(ref_out))?;
+
+    let fingerprint = match &fp_spec.hash {
+        Some(cmd) => {
+            let fp = hash_output(&vars.expand_all(cmd)?, &cwd, &env, &arm_dir)?;
+            if let Some(want) = reference
+                && want != fp
+            {
+                bail!(
+                    "output fingerprint {} differs from the control's {} (arm {ref_label}); \
+                     refusing to time a run whose output changed. Compare {} with the control arm's out/",
+                    short(&fp),
+                    short(want),
+                    out.display(),
+                );
+            }
+
+            Some(fp)
+        }
+        None => None,
+    };
+
+    let gate_passed = match &fp_spec.gate {
         Some(cmd) => {
             let argv = vars.expand_all(cmd)?;
             let log = arm_dir.join("gate.txt");
@@ -209,37 +351,7 @@ fn run_arm(result: &RunResult, slot: &Slot, reference: &mut Option<Reference>) -
         None => None,
     };
 
-    let metric = read_metric(&bench.metric, &vars).wrap_err("reading the metric")?;
-
-    if reference.is_none() {
-        if slot.arm != Arm::Control {
-            bail!("the first arm must be a control arm");
-        }
-
-        *reference = Some(Reference {
-            label: label.clone(),
-            out: out.clone(),
-            fingerprint: fingerprint.clone(),
-        });
-    }
-
-    let invalid_reason = other_processes(&gpu_before, "before")
-        .or_else(|| other_processes(&gpu_after, "after"))
-        .or_else(|| apple.as_ref().and_then(AppleArm::invalid_reason));
-    Ok(ArmRecord {
-        slot: slot.clone(),
-        label,
-        dir: arm_dir,
-        metric,
-        wall_s,
-        fingerprint,
-        gate_passed,
-        valid: invalid_reason.is_none(),
-        invalid_reason,
-        gpu_before,
-        gpu_after,
-        apple,
-    })
+    Ok((fingerprint, gate_passed))
 }
 
 /// Runs the hash command and returns its trimmed stdout, refusing empty output or the
