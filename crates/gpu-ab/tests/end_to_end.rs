@@ -678,7 +678,40 @@ fn a_check_that_checks_nothing_is_refused() {
         .replace("[bench.quick]\n", "[bench.quick]\ncwd = \"{out}\"\n");
     assert_eq!(relative.matches("sha256sum < result.txt").count(), 1);
     assert!(relative.contains("cwd = \"{out}\""));
-    fs::write(fx.path("adapter.toml"), relative).unwrap();
+    // a per-arm variable doesn't make a shared path per-arm, nor does a per-arm cwd
+    let shared_hash = adapter.replace(
+        r#"hash = ["sh", "-c", "sha256sum {out}/result.txt | cut -c1-64"]"#,
+        r#"hash = ["sh", "-c", "sha256sum < {repo}/result.txt"]"#,
+    );
+    assert_ne!(shared_hash, adapter);
+    let per_arm_tmp = shared_hash.replace("env = { COUNTER", "env = { TMPDIR = \"{out}\", COUNTER");
+    let per_arm_cwd = shared_hash.replace("[bench.quick]\n", "[bench.quick]\ncwd = \"{out}\"\n");
+    for shared in [per_arm_tmp, per_arm_cwd] {
+        assert_ne!(shared, shared_hash);
+        fs::write(fx.path("adapter.toml"), &shared).unwrap();
+        let out = fx.gpu_ab(
+            &[
+                "prepare",
+                "--adapter",
+                "adapter.toml",
+                "--label",
+                "noop",
+                "--ctl",
+                "ctl.sh",
+                "--aa",
+                "--run-dir",
+                "noop",
+            ],
+            &[],
+        );
+        assert!(!out.status.success(), "{shared}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("this arm's own output"),
+            "{shared}"
+        );
+    }
+
+    fs::write(fx.path("adapter.toml"), &relative).unwrap();
     let (out, result) = fx.prepare_and_run("relative", &["--exp", "broken.sh"], &[]);
     assert!(
         !out.status.success(),

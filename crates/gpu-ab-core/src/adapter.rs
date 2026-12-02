@@ -194,9 +194,11 @@ impl Bench {
 
         let fp = &self.fingerprint;
         let per_arm = |s: &String| ARM_OUTPUT.iter().any(|p| s.contains(p));
-        // a working directory or variable inside the arm lets a check name its files
-        // relative to it, as in cwd = "{out}" with `sha256sum < result.txt`
-        let arm_scoped = self.cwd.iter().chain(self.env.values()).any(per_arm);
+        // a working directory inside the arm lets a check name its files relative to it,
+        // as in cwd = "{out}" with `sha256sum < result.txt`; env doesn't count, since a
+        // per-arm TMPDIR says nothing about which file the check reads
+        let arm_cwd = self.cwd.iter().any(per_arm);
+        let shared = |s: &String| SHARED_PATHS.iter().any(|p| s.contains(p));
         if fp.hash.is_none() && fp.gate.is_none() {
             bail!("fingerprint needs a hash command, a gate command or both");
         }
@@ -208,11 +210,12 @@ impl Bench {
 
             // checks run after every arm is timed, so one that reads a shared path such as
             // {repo}/result.txt would see only the last arm's output on every arm
-            if !arm_scoped && !cmd.iter().any(per_arm) {
+            let reads_arm = cmd.iter().any(per_arm) || (arm_cwd && !cmd.iter().any(shared));
+            if !reads_arm {
                 bail!(
                     "fingerprint command {cmd:?} must read this arm's own output through one of \
-                     {ARM_OUTPUT:?}, in the command or in the bench's cwd or env; checks run after \
-                     every arm, so shared paths hold only the last arm's"
+                     {ARM_OUTPUT:?}, or relative to a cwd inside the arm; checks run after every arm, \
+                     so shared paths hold only the last arm's"
                 );
             }
 
@@ -245,6 +248,9 @@ impl Bench {
 
 /// Placeholders that point into one arm's own files; every fingerprint command needs one
 const ARM_OUTPUT: [&str; 3] = ["{out}", "{arm_dir}", "{stdout}"];
+
+/// Placeholders for paths every arm shares
+const SHARED_PATHS: [&str; 2] = ["{repo}", "{run_dir}"];
 
 /// Whether a command always succeeds without looking at anything, such as `true`
 fn is_no_op(cmd: &[String]) -> bool {
