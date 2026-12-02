@@ -238,7 +238,16 @@ impl RunResult {
             return s;
         }
 
+        let not_compared = match &plan.output {
+            OutputCheck::Changed { reason } => Some(format!("outputs NOT compared: changed-output run ({reason})")),
+            OutputCheck::Identical => None,
+        };
+
         if self.status != Status::Complete {
+            if let Some(line) = &not_compared {
+                let _ = writeln!(s, "- Accuracy: {line}");
+            }
+
             let checked = self
                 .arms
                 .iter()
@@ -307,11 +316,9 @@ impl RunResult {
 
         let checked = self.arms.len();
         let mut acc = Vec::new();
-        match &plan.output {
-            OutputCheck::Changed { reason } => {
-                acc.push(format!("outputs NOT compared: changed-output run ({reason})"));
-            }
-            OutputCheck::Identical => {
+        match not_compared {
+            Some(line) => acc.push(line),
+            None => {
                 if let Some(fp) = &self.reference_fingerprint {
                     acc.push(format!(
                         "output fingerprint {} identical on all {checked} arms",

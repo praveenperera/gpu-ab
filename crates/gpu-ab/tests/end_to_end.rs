@@ -547,6 +547,17 @@ fn changed_output_run_is_timed_without_comparing_outputs() {
     let printed = stdout(&out);
     assert!(printed.contains("outputs were NOT compared"), "{printed}");
 
+    // a changed-output run refused for another reason still says outputs weren't compared
+    write_exec(&fx.path("fail.sh"), "#!/bin/sh\nexit 2\n");
+    let (out, result) = fx.prepare_and_run("failfast", &["--exp", "fail.sh", "--changed-output", reason], &[]);
+    assert!(!out.status.success());
+    assert_eq!(result["status"], "failed");
+    let log = fs::read_to_string(fx.path("failfast/LOG-entry.md")).unwrap();
+    assert!(
+        log.contains(&format!("- Accuracy: {said}")) && log.contains("refused"),
+        "{log}"
+    );
+
     // the mode must be chosen with a reason, and never for an A/A run
     let out = fx.gpu_ab(
         &[
@@ -593,7 +604,12 @@ fn changed_output_run_is_timed_without_comparing_outputs() {
 fn a_check_that_checks_nothing_is_refused() {
     let fx = Fixture::new();
     let adapter = fs::read_to_string(fx.path("adapter.toml")).unwrap();
-    for gate in [r#"["true"]"#, r#"["/usr/bin/true"]"#, r#"["sh", "-c", "exit 0"]"#] {
+    for gate in [
+        r#"["true"]"#,
+        r#"["/usr/bin/true", "{out}"]"#,
+        r#"["sh", "-c", "exit 0"]"#,
+        r#"["sh", "-ec", "exit 0", "{out}"]"#,
+    ] {
         let no_op = adapter.replace(
             r#"gate = ["cmp", "{out}/result.txt", "{ctl_out}/result.txt"]"#,
             &format!("gate = {gate}"),
@@ -618,9 +634,72 @@ fn a_check_that_checks_nothing_is_refused() {
         assert!(!out.status.success(), "{gate}");
         let err = String::from_utf8_lossy(&out.stderr);
         assert!(
-            err.contains("checks nothing") && err.contains("--changed-output"),
-            "{err}"
+            err.contains("checks nothing") || err.contains("this arm's own output"),
+            "{gate}: {err}"
         );
+    }
+
+    // checks run after every arm, so a hash of a shared path would see only the last arm's
+    // file, and one that reads nothing proves nothing
+    for hash in [r#"["echo", "ok"]"#, r#"["sh", "-c", "sha256sum < {repo}/result.txt"]"#] {
+        let shared = adapter.replace(
+            r#"hash = ["sh", "-c", "sha256sum {out}/result.txt | cut -c1-64"]"#,
+            &format!("hash = {hash}"),
+        );
+        assert_ne!(adapter, shared);
+        fs::write(fx.path("adapter.toml"), shared).unwrap();
+        let out = fx.gpu_ab(
+            &[
+                "prepare",
+                "--adapter",
+                "adapter.toml",
+                "--label",
+                "noop",
+                "--ctl",
+                "ctl.sh",
+                "--aa",
+                "--run-dir",
+                "noop",
+            ],
+            &[],
+        );
+        assert!(!out.status.success(), "{hash}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("this arm's own output"), "{hash}: {err}");
+    }
+    assert!(!fx.path("noop").exists());
+}
+
+#[test]
+fn checks_run_without_the_arms_gpu_selection() {
+    let fx = Fixture::new();
+    let adapter = fs::read_to_string(fx.path("adapter.toml")).unwrap();
+    let recording = adapter.replace(
+        r#"gate = ["cmp", "{out}/result.txt", "{ctl_out}/result.txt"]"#,
+        r#"gate = ["sh", "-c", "echo \"${CUDA_VISIBLE_DEVICES-unset}\" > \"$1/cvd\"; cmp \"$2\" \"$3\"", "sh", "{arm_dir}", "{out}/result.txt", "{ctl_out}/result.txt"]"#,
+    );
+    assert_ne!(adapter, recording);
+    fs::write(fx.path("adapter.toml"), recording).unwrap();
+
+    // the arms ask for GPU 0; the queue's check task has none, and must keep it that way
+    let (out, result) = fx.prepare_and_run(
+        "cvd",
+        &[
+            "--exp",
+            "fast.sh",
+            "--noise",
+            "0.2%",
+            "--ctl-env",
+            "CUDA_VISIBLE_DEVICES=0",
+            "--exp-env",
+            "CUDA_VISIBLE_DEVICES=0",
+        ],
+        &[("CUDA_VISIBLE_DEVICES", "")],
+    );
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    for arm in result["arms"].as_array().unwrap() {
+        let seen = fs::read_to_string(Path::new(arm["dir"].as_str().unwrap()).join("cvd")).unwrap();
+        assert_eq!(seen.trim(), "", "{}", arm["label"]);
     }
 }
 

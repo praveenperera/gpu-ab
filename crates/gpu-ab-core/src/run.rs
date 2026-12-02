@@ -25,6 +25,15 @@ use crate::{
     time::now_ct,
 };
 
+/// Variables that pick a GPU; checks run without the arm's values for them, since in
+/// the queue they run as a CPU task after the GPU has gone to the next job
+const GPU_SELECTORS: [&str; 4] = [
+    "CUDA_VISIBLE_DEVICES",
+    "NVIDIA_VISIBLE_DEVICES",
+    "HIP_VISIBLE_DEVICES",
+    "ROCR_VISIBLE_DEVICES",
+];
+
 /// sha256 of empty input: a hash command whose glob matched nothing prints this
 const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
@@ -311,7 +320,8 @@ fn check_arm(
     let fp_spec = &result.plan.bench.fingerprint;
     let arm_dir = arm_dir(result, slot);
     let out = arm_dir.join("out");
-    let ArmContext { vars, cwd, env } = ArmContext::new(result, slot, Some(ref_out))?;
+    let ArmContext { vars, cwd, mut env } = ArmContext::new(result, slot, Some(ref_out))?;
+    env.retain(|k, _| !GPU_SELECTORS.contains(&k.as_str()));
 
     let fingerprint = match &fp_spec.hash {
         Some(cmd) => {

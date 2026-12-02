@@ -202,6 +202,15 @@ impl Bench {
                 bail!("fingerprint commands must name a program");
             }
 
+            // checks run after every arm is timed, so one that reads a shared path such as
+            // {repo}/result.txt would see only the last arm's output on every arm
+            if !cmd.iter().any(|a| ARM_OUTPUT.iter().any(|p| a.contains(p))) {
+                bail!(
+                    "fingerprint command {cmd:?} must read this arm's own output through one of \
+                     {ARM_OUTPUT:?}; checks run after every arm, so shared paths hold only the last arm's"
+                );
+            }
+
             // a check that always passes compares nothing while the log claims it did
             if is_no_op(cmd) {
                 bail!(
@@ -229,18 +238,24 @@ impl Bench {
     }
 }
 
+/// Placeholders that point into one arm's own files; every fingerprint command needs one
+const ARM_OUTPUT: [&str; 3] = ["{out}", "{arm_dir}", "{stdout}"];
+
 /// Whether a command always succeeds without looking at anything, such as `true`
 fn is_no_op(cmd: &[String]) -> bool {
     let program = Path::new(&cmd[0])
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or_default();
+    // `sh -c`, `sh -ec`, `bash -lc` and the like run their next argument as the script
     let shell_body = match (program, cmd.get(1).map(String::as_str)) {
-        ("sh" | "bash" | "zsh", Some("-c")) => cmd.get(2).map(|b| b.trim()),
+        ("sh" | "bash" | "zsh" | "dash", Some(flags)) if flags.starts_with('-') && flags.contains('c') => {
+            cmd.get(2).map(|b| b.trim())
+        }
         _ => None,
     };
     let no_op = |s: &str| matches!(s, "true" | ":" | "exit 0");
-    (cmd.len() == 1 && no_op(program)) || shell_body.is_some_and(no_op)
+    no_op(program) || shell_body.is_some_and(no_op)
 }
 
 /// Placeholder values for one arm
