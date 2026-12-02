@@ -668,6 +668,24 @@ fn a_check_that_checks_nothing_is_refused() {
         assert!(err.contains("this arm's own output"), "{hash}: {err}");
     }
     assert!(!fx.path("noop").exists());
+
+    // a check may name the arm's files relative to a per-arm working directory
+    let relative = adapter
+        .replace(
+            r#"hash = ["sh", "-c", "sha256sum {out}/result.txt | cut -c1-64"], "#,
+            r#"hash = ["sh", "-c", "sha256sum < result.txt"], "#,
+        )
+        .replace("[bench.quick]\n", "[bench.quick]\ncwd = \"{out}\"\n");
+    assert_eq!(relative.matches("sha256sum < result.txt").count(), 1);
+    assert!(relative.contains("cwd = \"{out}\""));
+    fs::write(fx.path("adapter.toml"), relative).unwrap();
+    let (out, result) = fx.prepare_and_run("relative", &["--exp", "broken.sh"], &[]);
+    assert!(
+        !out.status.success(),
+        "the relative hash still sees each arm's own file"
+    );
+    assert!(String::from_utf8_lossy(&out.stderr).contains("output fingerprint"));
+    assert_eq!(result["status"], "failed");
 }
 
 #[test]

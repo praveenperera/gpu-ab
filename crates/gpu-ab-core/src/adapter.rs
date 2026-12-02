@@ -193,6 +193,10 @@ impl Bench {
         }
 
         let fp = &self.fingerprint;
+        let per_arm = |s: &String| ARM_OUTPUT.iter().any(|p| s.contains(p));
+        // a working directory or variable inside the arm lets a check name its files
+        // relative to it, as in cwd = "{out}" with `sha256sum < result.txt`
+        let arm_scoped = self.cwd.iter().chain(self.env.values()).any(per_arm);
         if fp.hash.is_none() && fp.gate.is_none() {
             bail!("fingerprint needs a hash command, a gate command or both");
         }
@@ -204,10 +208,11 @@ impl Bench {
 
             // checks run after every arm is timed, so one that reads a shared path such as
             // {repo}/result.txt would see only the last arm's output on every arm
-            if !cmd.iter().any(|a| ARM_OUTPUT.iter().any(|p| a.contains(p))) {
+            if !arm_scoped && !cmd.iter().any(per_arm) {
                 bail!(
                     "fingerprint command {cmd:?} must read this arm's own output through one of \
-                     {ARM_OUTPUT:?}; checks run after every arm, so shared paths hold only the last arm's"
+                     {ARM_OUTPUT:?}, in the command or in the bench's cwd or env; checks run after \
+                     every arm, so shared paths hold only the last arm's"
                 );
             }
 
